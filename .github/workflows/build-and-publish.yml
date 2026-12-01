@@ -312,8 +312,16 @@ jobs:
               echo "==> ${PKG}@${VERSION} is already published, skipping"
               continue
             fi
-            echo "==> Publishing ${PKG}@${VERSION}"
-            (cd "packages/${platform}" && npm publish --provenance --access public)
+            # npm gives every publish the `latest` tag unless told otherwise,
+            # and refuses to move it backwards: a previous major's patch
+            # (18.7.1 after 19.0.0) is published under `pg<major>` instead.
+            LATEST="$(npm view "${PKG}" dist-tags.latest)"
+            TAG=latest
+            if [ -n "${LATEST}" ] && [ "$(printf '%s\n%s\n' "${LATEST}" "${VERSION}" | sort -V | tail -n 1)" != "${VERSION}" ]; then
+              TAG="pg${VERSION%%.*}"
+            fi
+            echo "==> Publishing ${PKG}@${VERSION} (tag ${TAG})"
+            (cd "packages/${platform}" && npm publish --provenance --access public --tag "${TAG}")
           done
 
       - name: Tag the release
