@@ -87,7 +87,9 @@ if [ "$OS" = "linux" ]; then
   export LDFLAGS="-L${STATIC_LIBS}"
 fi
 export CFLAGS="-O2"
-# macOS: run on releases older than the build runner's.
+# macOS: run on releases older than the build runner's — as old as the oldest
+# the @embedded-postgres server beside them needs (its darwin builds: 13.0 for
+# 18.x, 14.0 for 19.x). Step 5 checks every binary was built for it.
 if [ "$OS" = "darwin" ]; then export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}"; fi
 
 cd "${SRC}"
@@ -147,6 +149,12 @@ for entry in "${TOOLS[@]}"; do
   echo "${DEPS}"
   if echo "${DEPS}" | grep -Eiq 'libpq|libssl|libcrypto|libicu|libreadline|libedit'; then
     echo "ERROR: ${tool} links a library it must not"; exit 1
+  fi
+  if [ "$OS" = "darwin" ]; then
+    MINOS="$(otool -l "${BIN}" | awk '/LC_BUILD_VERSION/ { b = 1 } b && $1 == "minos" { print $2; exit }')"
+    [ "${MINOS}" = "${MACOSX_DEPLOYMENT_TARGET}" ] \
+      || { echo "ERROR: ${tool} is built for macOS ${MINOS:-?}, not ${MACOSX_DEPLOYMENT_TARGET}"; exit 1; }
+    echo "${tool}: minos ${MINOS}"
   fi
   if [ "$OS" = "linux" ] && echo "${DEPS}" | grep -q 'libz\.so'; then
     echo "ERROR: ${tool} links zlib dynamically"; exit 1

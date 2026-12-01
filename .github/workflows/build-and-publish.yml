@@ -136,9 +136,13 @@ jobs:
         include:
           - platform: darwin-arm64
             runner: macos-latest
+          # Built natively on GitHub's Intel image: under Rosetta on
+          # macos-latest the job was repeatedly never given a runner
+          # (2026-12-01). GitHub's Intel macOS images retire around late 2027
+          # — revisit before then (cross-compile on arm64 with -arch x86_64,
+          # or drop darwin-x64 with @embedded-postgres).
           - platform: darwin-x64
-            runner: macos-latest
-            arch: x86_64
+            runner: macos-15-intel
           # 22.04 on purpose: glibc stays dynamic, so the build host's glibc
           # is the oldest one the binaries run on.
           - platform: linux-x64
@@ -163,34 +167,20 @@ jobs:
       - name: Build
         env:
           PG_VERSION: ${{ needs.resolve.outputs.pg_version }}
-          ARCH: ${{ matrix.arch }}
-        run: |
-          if [ -n "${ARCH}" ]; then
-            arch "-${ARCH}" bash scripts/build.sh
-          else
-            bash scripts/build.sh
-          fi
+        run: bash scripts/build.sh
 
       - name: Fetch the matching embedded-postgres server
         env:
           EMBEDDED_POSTGRES_VERSION: ${{ needs.resolve.outputs.embedded_postgres_version }}
           PLATFORM: ${{ matrix.platform }}
         run: |
-          # --force: darwin-x64 is fetched on an arm64 runner (run under Rosetta).
-          npm install --no-save --force --prefix .smoke \
+          npm install --no-save --prefix .smoke \
             "@embedded-postgres/${PLATFORM}@${EMBEDDED_POSTGRES_VERSION}"
 
       - name: Smoke test (dump → restore against the server)
         env:
           PLATFORM: ${{ matrix.platform }}
-          ARCH: ${{ matrix.arch }}
-        run: |
-          SERVER=".smoke/node_modules/@embedded-postgres/${PLATFORM}"
-          if [ -n "${ARCH}" ]; then
-            arch "-${ARCH}" bash scripts/smoke-test.sh "$SERVER"
-          else
-            bash scripts/smoke-test.sh "$SERVER"
-          fi
+        run: bash scripts/smoke-test.sh ".smoke/node_modules/@embedded-postgres/${PLATFORM}"
 
       - name: Fetch the previous major's server and client
         id: prev
@@ -217,8 +207,7 @@ jobs:
           SERVER="$(newest "@embedded-postgres/${PLATFORM}" "${CLIENT_MM}")"
           [ -n "${SERVER}" ] || { echo "::error::no @embedded-postgres/${PLATFORM} of PostgreSQL ${CLIENT_MM} is published"; exit 1; }
           echo "upgrade from: @embedded-postgres/${PLATFORM}@${SERVER} + @equin/pg-client-${PLATFORM}@${CLIENT}"
-          # --force: darwin-x64 is fetched on an arm64 runner (run under Rosetta).
-          npm install --no-save --force --prefix .smoke-prev \
+          npm install --no-save --prefix .smoke-prev \
             "@embedded-postgres/${PLATFORM}@${SERVER}" "@equin/pg-client-${PLATFORM}@${CLIENT}"
           echo "run=true" >> "$GITHUB_OUTPUT"
 
@@ -226,16 +215,11 @@ jobs:
         if: steps.prev.outputs.run == 'true'
         env:
           PLATFORM: ${{ matrix.platform }}
-          ARCH: ${{ matrix.arch }}
         run: |
-          ARGS=(".smoke-prev/node_modules/@embedded-postgres/${PLATFORM}"
-            ".smoke-prev/node_modules/@equin/pg-client-${PLATFORM}"
-            ".smoke/node_modules/@embedded-postgres/${PLATFORM}")
-          if [ -n "${ARCH}" ]; then
-            arch "-${ARCH}" bash scripts/upgrade-smoke-test.sh "${ARGS[@]}"
-          else
-            bash scripts/upgrade-smoke-test.sh "${ARGS[@]}"
-          fi
+          bash scripts/upgrade-smoke-test.sh \
+            ".smoke-prev/node_modules/@embedded-postgres/${PLATFORM}" \
+            ".smoke-prev/node_modules/@equin/pg-client-${PLATFORM}" \
+            ".smoke/node_modules/@embedded-postgres/${PLATFORM}"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v5
