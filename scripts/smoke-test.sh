@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Prove the built pg_dump / pg_restore work against the SERVER they ship beside:
+# Prove the built client tools work against the SERVER they ship beside:
 # the @embedded-postgres package Singularity runs. A scratch cluster gets a
 # database with data (a non-ASCII row, a sequence, a foreign key, an index); it
 # is dumped with -Fc, restored into a second database, and both are dumped to
@@ -29,11 +29,11 @@ stop() { "${SERVER_BIN}/pg_ctl" -D "${DATA}" -m immediate stop >/dev/null 2>&1 |
 trap stop EXIT
 
 "${SERVER_BIN}/postgres" --version
-"${CLIENT_BIN}/pg_dump" --version
-"${CLIENT_BIN}/pg_restore" --version
 # The point of shipping these: client and server from ONE Postgres release.
+# Every shipped tool, so a tool the build dropped fails here too.
 SERVER_V="$("${SERVER_BIN}/postgres" --version | awk '{print $NF}')"
-for tool in pg_dump pg_restore; do
+for tool in pg_dump pg_restore pg_dumpall psql pg_upgrade pg_controldata pg_resetwal vacuumdb; do
+  "${CLIENT_BIN}/${tool}" --version
   CLIENT_V="$("${CLIENT_BIN}/${tool}" --version | awk '{print $NF}')"
   [ "${CLIENT_V}" = "${SERVER_V}" ] \
     || { echo "ERROR: ${tool} ${CLIENT_V} != server ${SERVER_V}"; exit 1; }
@@ -41,7 +41,7 @@ done
 
 "${SERVER_BIN}/initdb" -D "${DATA}" -U smoke --auth=trust -E UTF8 --locale=C >/dev/null
 
-# Seed through single-user mode: no psql needed, and none is shipped.
+# Seed through single-user mode, independent of the client under test.
 single() { "${SERVER_BIN}/postgres" --single -D "${DATA}" "$1" >/dev/null; }
 printf 'CREATE DATABASE src;\nCREATE DATABASE dst;\n' | single postgres
 single src <<'SQL'
@@ -65,6 +65,11 @@ plain() { "${CLIENT_BIN}/pg_dump" "$1" | grep -Ev '^\\(un)?restrict '; }
 plain src > "${WORK}/src.sql"
 plain dst > "${WORK}/dst.sql"
 diff -u "${WORK}/src.sql" "${WORK}/dst.sql"
+
+# pg_dumpall (globals) and psql run against the server too.
+"${CLIENT_BIN}/pg_dumpall" --globals-only | grep -q 'ROLE smoke'
+[ "$("${CLIENT_BIN}/psql" -X -At -d dst -c 'SELECT count(*) FROM child')" = 20000 ] \
+  || { echo "ERROR: psql read the wrong row count"; exit 1; }
 grep -q 'héllo wörld ✓' "${WORK}/dst.sql"
 grep -q 'child_parent_idx' "${WORK}/dst.sql"
 

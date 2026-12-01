@@ -1,9 +1,15 @@
 #!/usr/bin/env bash
-# Build pg_dump + pg_restore for the host platform from the official PostgreSQL
-# source tarball, with libpq (and, on Linux, zlib) linked statically so the
-# binaries need nothing beyond the OS C library.
+# Build the PostgreSQL frontend tools a server-only package lacks, for the host
+# platform, from the official PostgreSQL source tarball, with libpq (and, on
+# Linux, zlib) linked statically so the binaries need nothing beyond the OS C
+# library:
+#   - dump / restore: pg_dump, pg_restore, pg_dumpall, psql
+#   - major upgrade: pg_upgrade and the tools it runs beside the server's own
+#     postgres / pg_ctl / initdb — pg_controldata, pg_resetwal (both majors'
+#     bin dirs) and vacuumdb (the new major's), per check_bin_dir() in
+#     src/bin/pg_upgrade/exec.c
 #
-# Output: packages/<platform>/native/bin/{pg_dump,pg_restore}
+# Output: packages/<platform>/native/bin/<tool> for every tool in TOOLS
 set -euo pipefail
 
 # The PostgreSQL release to build, <major>.<minor> (e.g. 18.4). Required: the
@@ -28,6 +34,20 @@ case "$(uname -m)" in
 esac
 PLATFORM="${OS}-${ARCH}"
 JOBS="$(nproc 2>/dev/null || sysctl -n hw.logicalcpu)"
+
+# Every tool shipped, as <tool>:<source dir under src/bin>. The one list the
+# build, the link check and the version check walk (bash 3.2 on macOS: no
+# associative arrays).
+TOOLS=(
+  pg_dump:pg_dump
+  pg_restore:pg_dump
+  pg_dumpall:pg_dump
+  psql:psql
+  pg_upgrade:pg_upgrade
+  pg_controldata:pg_controldata
+  pg_resetwal:pg_resetwal
+  vacuumdb:scripts
+)
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(dirname "$SCRIPT_DIR")"
@@ -84,7 +104,7 @@ if [ ! -f config.status ]; then
     --with-zlib
 fi
 
-# ── 3. Build only what pg_dump / pg_restore need ─────────────────────────
+# ── 3. Build only what the tools need ────────────────────────────────────
 make -j"${JOBS}" -C src/backend generated-headers
 make -j"${JOBS}" -C src/common
 make -j"${JOBS}" -C src/port
@@ -97,16 +117,21 @@ make -j"${JOBS}" -C src/fe_utils
 # libpq.a carries no pgcommon/pgport objects: the shared libpq links the
 # `_shlib` variants in and EXPORTS some of them (pg_char_to_encoding, …), which
 # frontend programs expect from libpq — their own -lpgcommon renames its copies
-# to *_private. So the `_shlib` archives go right after libpq.a.
+# to *_private. So the `_shlib` archives go right after libpq.a. (Tools that
+# never link libpq — pg_controldata, pg_resetwal — ignore the override.)
 LIBPQ_A="${SRC}/src/interfaces/libpq/libpq.a"
 [ -f "${LIBPQ_A}" ] || { echo "libpq.a was not built"; exit 1; }
-rm -f src/bin/pg_dump/pg_dump src/bin/pg_dump/pg_restore
-make -j"${JOBS}" -C src/bin/pg_dump pg_dump pg_restore \
-  libpq="${LIBPQ_A} -L${SRC}/src/common -L${SRC}/src/port -lpgcommon_shlib -lpgport_shlib -lpthread"
+for entry in "${TOOLS[@]}"; do
+  tool="${entry%%:*}"; dir="${entry#*:}"
+  rm -f "src/bin/${dir}/${tool}"
+  make -j"${JOBS}" -C "src/bin/${dir}" "${tool}" \
+    libpq="${LIBPQ_A} -L${SRC}/src/common -L${SRC}/src/port -lpgcommon_shlib -lpgport_shlib -lpthread"
+done
 
 # ── 4. Copy, strip, sign ─────────────────────────────────────────────────
-for tool in pg_dump pg_restore; do
-  cp "src/bin/pg_dump/${tool}" "${OUT_DIR}/${tool}"
+for entry in "${TOOLS[@]}"; do
+  tool="${entry%%:*}"; dir="${entry#*:}"
+  cp "src/bin/${dir}/${tool}" "${OUT_DIR}/${tool}"
   strip "${OUT_DIR}/${tool}"
   # Stripping invalidates the linker's ad-hoc signature; arm64 macOS refuses
   # to run an unsigned binary.
@@ -114,12 +139,13 @@ for tool in pg_dump pg_restore; do
   chmod 755 "${OUT_DIR}/${tool}"
 done
 
-# ── 5. Prove the link: no libpq / ssl / icu / (linux) zlib dependency ────
-for tool in pg_dump pg_restore; do
+# ── 5. Prove the link: no libpq / ssl / icu / readline / (linux) zlib ────
+for entry in "${TOOLS[@]}"; do
+  tool="${entry%%:*}"
   BIN="${OUT_DIR}/${tool}"
   if [ "$OS" = "darwin" ]; then DEPS="$(otool -L "${BIN}")"; else DEPS="$(ldd "${BIN}" || true)"; fi
   echo "${DEPS}"
-  if echo "${DEPS}" | grep -Eiq 'libpq|libssl|libcrypto|libicu'; then
+  if echo "${DEPS}" | grep -Eiq 'libpq|libssl|libcrypto|libicu|libreadline|libedit'; then
     echo "ERROR: ${tool} links a library it must not"; exit 1
   fi
   if [ "$OS" = "linux" ] && echo "${DEPS}" | grep -q 'libz\.so'; then
@@ -128,6 +154,13 @@ for tool in pg_dump pg_restore; do
   "${BIN}" --version | grep -q "(PostgreSQL) ${PG_VERSION}\$" \
     || { echo "ERROR: ${tool} --version is not ${PG_VERSION}"; "${BIN}" --version; exit 1; }
 done
+
+# Nothing else in the output dir: a stale tool from an earlier build would be
+# published untested.
+EXPECTED="$(for entry in "${TOOLS[@]}"; do echo "${entry%%:*}"; done | sort)"
+ACTUAL="$(ls "${OUT_DIR}" | sort)"
+[ "${EXPECTED}" = "${ACTUAL}" ] \
+  || { echo "ERROR: ${OUT_DIR} holds"; echo "${ACTUAL}"; echo "expected"; echo "${EXPECTED}"; exit 1; }
 
 echo "==> Done: ${OUT_DIR}"
 ls -lh "${OUT_DIR}"

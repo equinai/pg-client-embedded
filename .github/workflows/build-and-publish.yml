@@ -25,6 +25,11 @@ on:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  # The first major whose published @equin/pg-client ships pg_controldata and
+  # pg_resetwal (the old side of pg_upgrade). A build of major N runs the
+  # upgrade smoke from N-1 when N-1 >= this; below it there is no client to
+  # upgrade from, which is a fact of the publish history, not a skipped check.
+  UPGRADE_FROM_MIN_MAJOR: 18
 
 jobs:
   resolve:
@@ -153,7 +158,7 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config curl bzip2 zlib1g-dev
+            build-essential pkg-config curl bzip2 zlib1g-dev bison flex
 
       - name: Build
         env:
@@ -185,6 +190,51 @@ jobs:
             arch "-${ARCH}" bash scripts/smoke-test.sh "$SERVER"
           else
             bash scripts/smoke-test.sh "$SERVER"
+          fi
+
+      - name: Fetch the previous major's server and client
+        id: prev
+        env:
+          PG_VERSION: ${{ needs.resolve.outputs.pg_version }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          PREV=$(( ${PG_VERSION%%.*} - 1 ))
+          if [ "${PREV}" -lt "${UPGRADE_FROM_MIN_MAJOR}" ]; then
+            echo "::notice::no upgrade smoke for PostgreSQL ${PG_VERSION}: @equin/pg-client ships the upgrade tools from major ${UPGRADE_FROM_MIN_MAJOR} on, so there is no ${PREV} to upgrade from"
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # The newest published release of <pkg> whose version starts with <prefix>. (a major, or major.minor)
+          newest() {
+            npm view "$1" versions --json \
+              | node -e 'for (const x of [].concat(JSON.parse(require("fs").readFileSync(0, "utf8")))) console.log(x)' \
+              | awk -F. -v p="$2" 'index($1 "." $2 ".", p ".") == 1' | sort -V | tail -n 1
+          }
+          CLIENT="$(newest "@equin/pg-client-${PLATFORM}" "${PREV}")"
+          [ -n "${CLIENT}" ] || { echo "::error::no @equin/pg-client-${PLATFORM} of PostgreSQL ${PREV} is published"; exit 1; }
+          CLIENT_MM="$(echo "${CLIENT}" | cut -d. -f1,2)"
+          SERVER="$(newest "@embedded-postgres/${PLATFORM}" "${CLIENT_MM}")"
+          [ -n "${SERVER}" ] || { echo "::error::no @embedded-postgres/${PLATFORM} of PostgreSQL ${CLIENT_MM} is published"; exit 1; }
+          echo "upgrade from: @embedded-postgres/${PLATFORM}@${SERVER} + @equin/pg-client-${PLATFORM}@${CLIENT}"
+          # --force: darwin-x64 is fetched on an arm64 runner (run under Rosetta).
+          npm install --no-save --force --prefix .smoke-prev \
+            "@embedded-postgres/${PLATFORM}@${SERVER}" "@equin/pg-client-${PLATFORM}@${CLIENT}"
+          echo "run=true" >> "$GITHUB_OUTPUT"
+
+      - name: Upgrade smoke test (pg_upgrade previous major → this one)
+        if: steps.prev.outputs.run == 'true'
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          ARGS=(".smoke-prev/node_modules/@embedded-postgres/${PLATFORM}"
+            ".smoke-prev/node_modules/@equin/pg-client-${PLATFORM}"
+            ".smoke/node_modules/@embedded-postgres/${PLATFORM}")
+          if [ -n "${ARCH}" ]; then
+            arch "-${ARCH}" bash scripts/upgrade-smoke-test.sh "${ARGS[@]}"
+          else
+            bash scripts/upgrade-smoke-test.sh "${ARGS[@]}"
           fi
 
       - name: Upload artifact
@@ -229,11 +279,11 @@ jobs:
           set -euo pipefail
           [[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::bad version '${VERSION}'"; exit 1; }
           for platform in darwin-arm64 darwin-x64 linux-x64 linux-arm64; do
+            # The artifact holds exactly the tools build.sh ships (it checks
+            # its output dir against its TOOLS list); the upload drops modes.
             mkdir -p "packages/${platform}/native/bin"
-            for tool in pg_dump pg_restore; do
-              cp "artifacts/pg-client-${platform}/${tool}" "packages/${platform}/native/bin/${tool}"
-              chmod 755 "packages/${platform}/native/bin/${tool}"
-            done
+            cp artifacts/pg-client-${platform}/* "packages/${platform}/native/bin/"
+            chmod 755 packages/${platform}/native/bin/*
             node -e '
               const fs = require("fs");
               const [p, version] = process.argv.slice(1);
