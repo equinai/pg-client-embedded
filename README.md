@@ -1,6 +1,9 @@
 # pg-client-embedded
 
-PostgreSQL client tools (`pg_dump`, `pg_restore`) packaged as per-platform npm packages. They are the companion to [`@embedded-postgres/*`](https://github.com/leinelissen/embedded-postgres), which ships only `initdb`, `pg_ctl` and `postgres`.
+PostgreSQL client tools packaged as per-platform npm packages. They are the companion to [`@embedded-postgres/*`](https://github.com/leinelissen/embedded-postgres), which ships only `initdb`, `pg_ctl` and `postgres`:
+
+- **dump / restore:** `pg_dump`, `pg_restore`, `pg_dumpall`, `psql`
+- **major upgrade:** `pg_upgrade`, `pg_controldata`, `pg_resetwal`, `vacuumdb` — with the server's `postgres` / `pg_ctl` / `initdb`, the full set `pg_upgrade` checks for in each bin dir (`check_bin_dir()` in `src/bin/pg_upgrade/exec.c`). Since `pg_upgrade` takes one bin dir per cluster, symlink the server package's three binaries beside these tools (see `scripts/upgrade-smoke-test.sh`).
 
 The tools are built from the official PostgreSQL release tarball, **the same version as the embedded server**. Your dump/restore client then comes from one pinned Postgres release, and nothing is needed on the PATH.
 
@@ -16,7 +19,7 @@ The tools are built from the official PostgreSQL release tarball, **the same ver
 Add all four as `optionalDependencies`. bun/npm installs only the one matching the platform. The binaries are at:
 
 ```
-node_modules/@equin/pg-client-<platform>/native/bin/{pg_dump,pg_restore}
+node_modules/@equin/pg-client-<platform>/native/bin/<tool>
 ```
 
 The packages have no install scripts.
@@ -30,7 +33,7 @@ The package version is the PostgreSQL version: `18.3.0` = PostgreSQL 18.3, which
 - **Linked in:** libpq, plus zlib on Linux. On macOS zlib is the system `libz`. The only other dependency is the C library.
 - **Left out:** no OpenSSL, GSSAPI, LDAP, ICU or readline. These tools talk to a local cluster over a Unix socket or localhost.
 - **zlib is included**, so compressed `-Fc` archives work both ways. lz4 and zstd are left out.
-- **CI proves every build before publishing:** the linked-library check in `scripts/build.sh`, then `scripts/smoke-test.sh`. The smoke test runs a real dump → restore round trip against the matching `@embedded-postgres` server, and checks the client and server versions are equal.
+- **CI proves every build before publishing:** the linked-library check in `scripts/build.sh`, then `scripts/smoke-test.sh`. The smoke test runs a real dump → restore round trip against the matching `@embedded-postgres` server, and checks every tool's version equals the server's. `scripts/upgrade-smoke-test.sh` then runs `pg_upgrade` from the previous major (its newest published `@embedded-postgres` server and `@equin/pg-client`) to this build: a live `--check`, the upgrade (`--clone` on macOS, `--copy` on Linux), the dumps before and after compared, and the old cluster restarted on its own major. The upgrade tools ship from 18.7.1 and 19.0.1 on (`UPGRADE_FROM_MIN_MAJOR` in the workflow); builds of major 18 have no previous major to upgrade from and skip it with a notice.
 
 ## Publishing a new release
 
