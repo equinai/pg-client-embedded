@@ -1,13 +1,19 @@
 name: Build and Publish
 
 # Publishes @equin/pg-client-* for every new @embedded-postgres release, with no
-# human step: a daily run resolves the newest server release, and publishes the
-# matching <major>.<minor>.0 clients if npm does not have them yet.
+# human step: a daily run resolves, for each PostgreSQL major still supported
+# here (the newest one and the one before it), the newest server release of
+# that major, and publishes the matching <major>.<minor>.0 clients if npm does
+# not have them yet.
 #
-#   schedule          newest server; build + publish only if not on npm yet
+#   schedule          newest server of each kept major; build + publish those not on npm yet
 #   workflow_dispatch the given version (server: newest with its major.minor); publish if not on npm
 #   push tag v*       same, version from the tag
-#   push main / PR    newest server; build + smoke test, never publish
+#   push main / PR    newest server of each kept major; build + smoke test, never publish
+#
+# Each resolved release builds and publishes on its own (release.yml, called
+# once per release): one major's failed or waiting build never holds back
+# another's publish.
 
 on:
   push:
@@ -25,21 +31,13 @@ on:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-  # The first major whose published @equin/pg-client ships pg_controldata and
-  # pg_resetwal (the old side of pg_upgrade). A build of major N runs the
-  # upgrade smoke from N-1 when N-1 >= this; below it there is no client to
-  # upgrade from, which is a fact of the publish history, not a skipped check.
-  UPGRADE_FROM_MIN_MAJOR: 18
 
 jobs:
   resolve:
     name: Resolve versions
     runs-on: ubuntu-latest
     outputs:
-      version: ${{ steps.resolve.outputs.version }}
-      pg_version: ${{ steps.resolve.outputs.pg_version }}
-      embedded_postgres_version: ${{ steps.resolve.outputs.embedded_postgres_version }}
-      publish: ${{ steps.resolve.outputs.publish }}
+      releases: ${{ steps.resolve.outputs.releases }}
     steps:
       - uses: actions/setup-node@v5
         with:
@@ -52,6 +50,11 @@ jobs:
           INPUT_VERSION: ${{ inputs.version }}
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
+          # How many PostgreSQL majors, counting back from the newest one
+          # @embedded-postgres has released, get their patches published: the
+          # newest (the next upgrade's target) and the one before it (what a
+          # checkout still on it pins, and what an upgrade starts from).
+          KEPT_MAJORS: 2
         run: |
           set -euo pipefail
           SERVER_PKG="@embedded-postgres/linux-x64"
@@ -59,18 +62,47 @@ jobs:
           # Every published server release, sorted oldest → newest by version.
           # (Not the `latest` dist-tag: a backport published after the newest
           # major would move it backwards.)
-          all_servers() {
-            npm view "${SERVER_PKG}" versions --json \
-              | node -e 'for (const x of [].concat(JSON.parse(require("fs").readFileSync(0, "utf8")))) console.log(x)' \
-              | sort -V
-          }
+          SERVERS="$(npm view "${SERVER_PKG}" versions --json \
+            | node -e 'for (const x of [].concat(JSON.parse(require("fs").readFileSync(0, "utf8")))) console.log(x)' \
+            | sort -V)"
+          [ -n "${SERVERS}" ] || { echo "::error::${SERVER_PKG} lists no release"; exit 1; }
+          # The client versions already on npm, one per line.
+          CLIENTS="$(npm view "@equin/pg-client-linux-x64" versions --json \
+            | node -e 'for (const x of [].concat(JSON.parse(require("fs").readFileSync(0, "utf8")))) console.log(x)')"
+          is_published() { grep -qxF "$1" <<< "${CLIENTS}"; }
 
-          # Whether <pkg>@<version> is on npm. Reads the package's version list:
-          # `npm view <pkg>@<missing> version` exits 1 (E404) on npm 11, which a
-          # check cannot tell from a failed lookup. A failed lookup fails the run.
-          is_published() {
-            npm view "$1" versions --json \
-              | node -e 'const v = [].concat(JSON.parse(require("fs").readFileSync(0, "utf8"))); process.stdout.write(String(v.includes(process.argv[1])))' "$2"
+          # Only these triggers may publish; push-main and pull_request never do.
+          case "${EVENT}/${REF_TYPE}" in
+            schedule/*|workflow_dispatch/*|push/tag) WANTS_PUBLISH=true ;;
+            *) WANTS_PUBLISH=false ;;
+          esac
+
+          RELEASES='[]'
+          {
+            echo "### pg-client releases (${EVENT})"
+            echo "| version | PostgreSQL | server | publish |"
+            echo "|---|---|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+          # add <version> <server>: one release to build. A scheduled run skips
+          # a version npm already has; a dispatched or tagged one still builds
+          # it (a re-run's proof) and only publishes what is missing.
+          add() {
+            local version="$1" embedded="$2" publish=false
+            [[ "${embedded}" =~ ${SERVER_RE} ]] || { echo "::error::unexpected ${SERVER_PKG} version '${embedded}'"; exit 1; }
+            local pg_version="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
+            if [ "${WANTS_PUBLISH}" = true ]; then
+              if is_published "${version}"; then
+                echo "@equin/pg-client ${version} is already published"
+                if [ "${EVENT}" = schedule ]; then return 0; fi
+              else
+                publish=true
+              fi
+            fi
+            echo "release: ${version} (PostgreSQL ${pg_version}, server ${embedded}, publish ${publish})"
+            echo "| ${version} | ${pg_version} | ${embedded} | ${publish} |" >> "$GITHUB_STEP_SUMMARY"
+            RELEASES="$(node -e 'const [l, version, pg_version, embedded_postgres_version, publish] = process.argv.slice(1);
+              console.log(JSON.stringify([...JSON.parse(l), { version, pg_version, embedded_postgres_version, publish: publish === "true" }]))' \
+              "${RELEASES}" "${version}" "${pg_version}" "${embedded}" "${publish}")"
           }
 
           if [ "${EVENT}" = "workflow_dispatch" ] || [ "${REF_TYPE}" = "tag" ]; then
@@ -78,247 +110,41 @@ jobs:
             if ! [[ "${VERSION}" =~ ^([0-9]+)\.([0-9]+)\.[0-9]+$ ]]; then
               echo "::error::version must be <major>.<minor>.<patch>, got '${VERSION}'"; exit 1
             fi
-            PG_VERSION="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
-            EMBEDDED="$(all_servers | awk -F. -v mm="${PG_VERSION}" '($1 "." $2) == mm' | tail -n 1)"
-            if [ -z "${EMBEDDED}" ]; then
-              echo "::error::${SERVER_PKG} has no release of PostgreSQL ${PG_VERSION}"; exit 1
-            fi
+            MM="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
+            EMBEDDED="$(awk -F. -v mm="${MM}" '($1 "." $2) == mm' <<< "${SERVERS}" | tail -n 1)"
+            [ -n "${EMBEDDED}" ] || { echo "::error::${SERVER_PKG} has no release of PostgreSQL ${MM}"; exit 1; }
+            add "${VERSION}" "${EMBEDDED}"
           else
-            EMBEDDED="$(all_servers | tail -n 1)"
-            if ! [[ "${EMBEDDED}" =~ ${SERVER_RE} ]]; then
-              echo "::error::unexpected ${SERVER_PKG} version '${EMBEDDED}'"; exit 1
-            fi
-            PG_VERSION="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
-            VERSION="${PG_VERSION}.0"
-          fi
-          if ! [[ "${EMBEDDED}" =~ ${SERVER_RE} ]]; then
-            echo "::error::unexpected ${SERVER_PKG} version '${EMBEDDED}'"; exit 1
-          fi
-
-          # Only these triggers may publish; push-main and pull_request never do.
-          case "${EVENT}/${REF_TYPE}" in
-            schedule/*|workflow_dispatch/*|push/tag) WANTS_PUBLISH=true ;;
-            *) WANTS_PUBLISH=false ;;
-          esac
-          PUBLISH=false
-          if [ "${WANTS_PUBLISH}" = true ]; then
-            PUBLISHED="$(is_published "@equin/pg-client-linux-x64" "${VERSION}")"
-            if [ "${PUBLISHED}" = false ]; then
-              PUBLISH=true
-            else
-              echo "@equin/pg-client ${VERSION} is already published: nothing to do"
-            fi
+            NEWEST="$(tail -n 1 <<< "${SERVERS}")"
+            [[ "${NEWEST}" =~ ${SERVER_RE} ]] || { echo "::error::unexpected ${SERVER_PKG} version '${NEWEST}'"; exit 1; }
+            NEWEST_MAJOR="${BASH_REMATCH[1]}"
+            for (( major = NEWEST_MAJOR - KEPT_MAJORS + 1; major <= NEWEST_MAJOR; major++ )); do
+              EMBEDDED="$(awk -F. -v m="${major}" '$1 == m' <<< "${SERVERS}" | tail -n 1)"
+              if [ -z "${EMBEDDED}" ]; then
+                echo "::error::${SERVER_PKG} has no release of PostgreSQL ${major}, a kept major (newest ${NEWEST_MAJOR}, KEPT_MAJORS ${KEPT_MAJORS})"; exit 1
+              fi
+              add "$(cut -d. -f1,2 <<< "${EMBEDDED}").0" "${EMBEDDED}"
+            done
           fi
 
-          echo "version=${VERSION} pg_version=${PG_VERSION} embedded_postgres_version=${EMBEDDED} publish=${PUBLISH}"
-          {
-            echo "version=${VERSION}"
-            echo "pg_version=${PG_VERSION}"
-            echo "embedded_postgres_version=${EMBEDDED}"
-            echo "publish=${PUBLISH}"
-          } >> "$GITHUB_OUTPUT"
-          {
-            echo "### pg-client ${VERSION}"
-            echo "- PostgreSQL: ${PG_VERSION}"
-            echo "- server: ${SERVER_PKG}@${EMBEDDED}"
-            echo "- publish: ${PUBLISH} (${EVENT})"
-          } >> "$GITHUB_STEP_SUMMARY"
+          [ "${RELEASES}" != '[]' ] || echo "nothing to build"
+          echo "releases=${RELEASES}" >> "$GITHUB_OUTPUT"
 
-  build:
-    name: Build ${{ matrix.platform }}
+  release:
+    name: ${{ matrix.release.version }}
     needs: resolve
     # A scheduled run with nothing new to publish stops at resolve.
-    if: github.event_name != 'schedule' || needs.resolve.outputs.publish == 'true'
-    runs-on: ${{ matrix.runner }}
+    if: needs.resolve.outputs.releases != '[]'
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - platform: darwin-arm64
-            runner: macos-latest
-          # Built natively on GitHub's Intel image: under Rosetta on
-          # macos-latest the job was repeatedly never given a runner
-          # (2026-12-01). GitHub's Intel macOS images retire around late 2027
-          # — revisit before then (cross-compile on arm64 with -arch x86_64,
-          # or drop darwin-x64 with @embedded-postgres).
-          - platform: darwin-x64
-            runner: macos-15-intel
-          # 22.04 on purpose: glibc stays dynamic, so the build host's glibc
-          # is the oldest one the binaries run on.
-          - platform: linux-x64
-            runner: ubuntu-22.04
-          - platform: linux-arm64
-            runner: ubuntu-22.04-arm
-
-    steps:
-      - uses: actions/checkout@v5
-
-      - uses: actions/setup-node@v5
-        with:
-          node-version: '22'
-
-      - name: Install build dependencies (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config curl bzip2 zlib1g-dev bison flex
-
-      - name: Build
-        env:
-          PG_VERSION: ${{ needs.resolve.outputs.pg_version }}
-        run: bash scripts/build.sh
-
-      - name: Fetch the matching embedded-postgres server
-        env:
-          EMBEDDED_POSTGRES_VERSION: ${{ needs.resolve.outputs.embedded_postgres_version }}
-          PLATFORM: ${{ matrix.platform }}
-        run: |
-          npm install --no-save --prefix .smoke \
-            "@embedded-postgres/${PLATFORM}@${EMBEDDED_POSTGRES_VERSION}"
-
-      - name: Smoke test (dump → restore against the server)
-        env:
-          PLATFORM: ${{ matrix.platform }}
-        run: bash scripts/smoke-test.sh ".smoke/node_modules/@embedded-postgres/${PLATFORM}"
-
-      - name: Fetch the previous major's server and client
-        id: prev
-        env:
-          PG_VERSION: ${{ needs.resolve.outputs.pg_version }}
-          PLATFORM: ${{ matrix.platform }}
-        run: |
-          set -euo pipefail
-          PREV=$(( ${PG_VERSION%%.*} - 1 ))
-          if [ "${PREV}" -lt "${UPGRADE_FROM_MIN_MAJOR}" ]; then
-            echo "::notice::no upgrade smoke for PostgreSQL ${PG_VERSION}: @equin/pg-client ships the upgrade tools from major ${UPGRADE_FROM_MIN_MAJOR} on, so there is no ${PREV} to upgrade from"
-            echo "run=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          # The newest published release of <pkg> whose version starts with <prefix>. (a major, or major.minor)
-          newest() {
-            npm view "$1" versions --json \
-              | node -e 'for (const x of [].concat(JSON.parse(require("fs").readFileSync(0, "utf8")))) console.log(x)' \
-              | awk -F. -v p="$2" 'index($1 "." $2 ".", p ".") == 1' | sort -V | tail -n 1
-          }
-          CLIENT="$(newest "@equin/pg-client-${PLATFORM}" "${PREV}")"
-          [ -n "${CLIENT}" ] || { echo "::error::no @equin/pg-client-${PLATFORM} of PostgreSQL ${PREV} is published"; exit 1; }
-          CLIENT_MM="$(echo "${CLIENT}" | cut -d. -f1,2)"
-          SERVER="$(newest "@embedded-postgres/${PLATFORM}" "${CLIENT_MM}")"
-          [ -n "${SERVER}" ] || { echo "::error::no @embedded-postgres/${PLATFORM} of PostgreSQL ${CLIENT_MM} is published"; exit 1; }
-          echo "upgrade from: @embedded-postgres/${PLATFORM}@${SERVER} + @equin/pg-client-${PLATFORM}@${CLIENT}"
-          npm install --no-save --prefix .smoke-prev \
-            "@embedded-postgres/${PLATFORM}@${SERVER}" "@equin/pg-client-${PLATFORM}@${CLIENT}"
-          echo "run=true" >> "$GITHUB_OUTPUT"
-
-      - name: Upgrade smoke test (pg_upgrade previous major → this one)
-        if: steps.prev.outputs.run == 'true'
-        env:
-          PLATFORM: ${{ matrix.platform }}
-        run: |
-          bash scripts/upgrade-smoke-test.sh \
-            ".smoke-prev/node_modules/@embedded-postgres/${PLATFORM}" \
-            ".smoke-prev/node_modules/@equin/pg-client-${PLATFORM}" \
-            ".smoke/node_modules/@embedded-postgres/${PLATFORM}"
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v5
-        with:
-          name: pg-client-${{ matrix.platform }}
-          path: packages/${{ matrix.platform }}/native/bin/
-          retention-days: 7
-
-  publish:
-    name: Publish npm packages
-    needs: [resolve, build]
-    if: needs.resolve.outputs.publish == 'true'
-    runs-on: ubuntu-latest
-    concurrency:
-      group: publish
-      cancel-in-progress: false
+        release: ${{ fromJSON(needs.resolve.outputs.releases) }}
     permissions:
       contents: write
       id-token: write
-
-    steps:
-      - uses: actions/checkout@v5
-
-      - uses: actions/setup-node@v5
-        with:
-          node-version: '22'
-          registry-url: 'https://registry.npmjs.org'
-
-      - name: Upgrade npm
-        run: npm install -g npm@latest
-
-      - name: Download all artifacts
-        uses: actions/download-artifact@v5
-        with:
-          path: artifacts/
-
-      - name: Stage binaries and set versions
-        env:
-          VERSION: ${{ needs.resolve.outputs.version }}
-        run: |
-          set -euo pipefail
-          [[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::bad version '${VERSION}'"; exit 1; }
-          for platform in darwin-arm64 darwin-x64 linux-x64 linux-arm64; do
-            # The artifact holds exactly the tools build.sh ships (it checks
-            # its output dir against its TOOLS list); the upload drops modes.
-            mkdir -p "packages/${platform}/native/bin"
-            cp artifacts/pg-client-${platform}/* "packages/${platform}/native/bin/"
-            chmod 755 packages/${platform}/native/bin/*
-            node -e '
-              const fs = require("fs");
-              const [p, version] = process.argv.slice(1);
-              const pkg = JSON.parse(fs.readFileSync(p, "utf8"));
-              pkg.version = version;
-              fs.writeFileSync(p, JSON.stringify(pkg, null, 2) + "\n");
-            ' "packages/${platform}/package.json" "${VERSION}"
-          done
-
-      - name: Publish platform packages
-        env:
-          VERSION: ${{ needs.resolve.outputs.version }}
-        run: |
-          set -euo pipefail
-          # Whether <pkg>@<version> is on npm. Reads the package's version list:
-          # `npm view <pkg>@<missing> version` exits 1 (E404) on npm 11, which a
-          # check cannot tell from a failed lookup. A failed lookup fails the run.
-          is_published() {
-            npm view "$1" versions --json \
-              | node -e 'const v = [].concat(JSON.parse(require("fs").readFileSync(0, "utf8"))); process.stdout.write(String(v.includes(process.argv[1])))' "$2"
-          }
-          for platform in darwin-arm64 darwin-x64 linux-x64 linux-arm64; do
-            PKG="@equin/pg-client-${platform}"
-            # Idempotent re-run: a package an earlier attempt published is skipped.
-            if [ "$(is_published "${PKG}" "${VERSION}")" = true ]; then
-              echo "==> ${PKG}@${VERSION} is already published, skipping"
-              continue
-            fi
-            # npm gives every publish the `latest` tag unless told otherwise,
-            # and refuses to move it backwards: a previous major's patch
-            # (18.7.1 after 19.0.0) is published under `pg<major>` instead.
-            LATEST="$(npm view "${PKG}" dist-tags.latest)"
-            TAG=latest
-            if [ -n "${LATEST}" ] && [ "$(printf '%s\n%s\n' "${LATEST}" "${VERSION}" | sort -V | tail -n 1)" != "${VERSION}" ]; then
-              TAG="pg${VERSION%%.*}"
-            fi
-            echo "==> Publishing ${PKG}@${VERSION} (tag ${TAG})"
-            (cd "packages/${platform}" && npm publish --provenance --access public --tag "${TAG}")
-          done
-
-      - name: Tag the release
-        # A tag-triggered run already has its tag. (A tag pushed with
-        # GITHUB_TOKEN does not re-trigger this workflow.)
-        if: github.ref_type != 'tag'
-        env:
-          TAG: v${{ needs.resolve.outputs.version }}
-        run: |
-          set -euo pipefail
-          if [ -n "$(git ls-remote --tags origin "refs/tags/${TAG}")" ]; then
-            echo "==> ${TAG} already exists"
-            exit 0
-          fi
-          git tag "${TAG}" "${GITHUB_SHA}"
-          git push origin "refs/tags/${TAG}"
+    uses: ./.github/workflows/release.yml
+    with:
+      version: ${{ matrix.release.version }}
+      pg_version: ${{ matrix.release.pg_version }}
+      embedded_postgres_version: ${{ matrix.release.embedded_postgres_version }}
+      publish: ${{ matrix.release.publish }}
